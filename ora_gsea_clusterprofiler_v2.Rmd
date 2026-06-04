@@ -1,0 +1,439 @@
+---
+title: "Overrepresentation Analysis and Gene Set Enrichment Analysis"
+output: html_document
+---
+
+# Overrepresentation Analysis (aka Pathway Enrichment Analysis) with ClusterProfiler
+
+### Initialize and Restore renv Environment
+
+renv is a bookkeeper, not a package installer. It records what you already have. It only installs packages when you move to a new environment via renv::restore()
+
+
+```{r, results="hide"}
+# renv setup 
+# Install renv if not already installed
+#if (!requireNamespace("renv", quietly = TRUE)) {
+  #install.packages("renv")
+#}
+
+#library(renv)
+
+# If running in Google Colab, point renv library to Google Drive for persistence
+# Uncomment the lines below ONLY if running in Google Colab:
+# Sys.setenv(RENV_PATHS_LIBRARY = "/content/drive/MyDrive/your_project/renv/library")
+# Sys.setenv(RENV_PATHS_CACHE   = "/content/drive/MyDrive/renv_cache")
+
+#Initialize th renv the first time you run the code
+#renv::init() #comment this after the first time. 
+
+# Activate the renv environment (reads .Rprofile and renv.lock) 
+#renv::activate() #uncomment this second time running the code
+
+# Restore all packages listed in renv.lock
+# This ensures the same package versions are used every time
+#renv::restore()
+# end renv setup 
+```
+
+### Install BiocManager, which is used to install and manage Bioconductor packages, if you don't have it already
+
+```{r, results="hide"}
+#if (!require("BiocManager", quietly = TRUE))
+    #install.packages("BiocManager")
+```
+
+### Once BiocManager is installed, you can use it to install clusterProfiler, org.Mm.eg.db, enrichplot
+
+```{r, results="hide"}
+ #For data management
+#install.packages("tidyverse")
+#install.packages("openxlsx")
+
+#BiocManager::install(c("clusterProfiler", "org.Hs.eg.db", "DOSE", "enrichplot", "ggupset", "msigdbr"))
+
+# For visualisation
+#install.packages("pheatmap")
+#install.package("RColorBrewer")
+```
+
+### Load the required libraries
+
+```{r, results="hide"}
+# Loading relevant libraries 
+library(tidyverse)
+library(RColorBrewer)
+library(pheatmap)
+library(clusterProfiler)
+library(enrichplot)
+library(msigdbr)
+library(readxl)
+```
+
+### Set the path to your folder
+
+```{r, results="hide"}
+## Set relevant paths
+base_path <- getwd()
+make_path <- function(folder) {
+  path <- file.path(base_path, folder)
+  if (!dir.exists(path)) dir.create(path, recursive = TRUE)
+  path
+}
+
+in_path  <- make_path("input")
+out_path <- make_path("output")
+```
+
+### Upload the results of the DESeq2 analysis to the input folder
+
+```{r, results="hide"}
+df <- read_excel(file.path(in_path, 'FinalRes.xlsx'))
+genes_in_data <- df$GeneSymbol
+head(df)
+```
+
+### Define the DEGs cutoffs (e.g., log2FoldChange, padj)
+
+```{r, results="hide"}
+library(tidyverse)
+
+df_sig <- df %>%
+  mutate(diffexpressed = case_when(
+    log2FoldChange > 0.5  & padj < 0.05 ~ "UP",
+    log2FoldChange < -0.5 & padj < 0.05 ~ "DOWN",
+    TRUE ~ "NO"
+  )) %>%
+  filter(diffexpressed != "NO") %>%
+  distinct(GeneSymbol, .keep_all = TRUE)
+
+cat("Found", nrow(df_sig), "significantly differentially expressed genes\n")
+cat("UP:  ", sum(df_sig$diffexpressed == "UP"),   "\n")
+cat("DOWN:", sum(df_sig$diffexpressed == "DOWN"), "\n")
+```
+
+```{r}
+head(df_sig)
+```
+
+### Prepare background gene list
+
+```{r}
+background_genes <- unique(na.omit(df$GeneSymbol))
+cat("Number of background genes:", length(background_genes), "\n")
+```
+
+### Define the gene sets or molecular signatures
+
+```{r}
+name_of_gene_set <- 'C5_BP'
+gene_sets_df <- msigdbr(species = 'Mus musculus', collection = 'C5', subcollection = 'GO:BP')
+head(gene_sets_df)
+```
+
+### Convert gene sets to clusterProfiler format
+
+```{r}
+gene_sets <- gene_sets_df %>%
+  dplyr::select(gs_name, gene_symbol)
+
+cat(paste("Loaded", length(unique(gene_sets$gs_name)), "gene sets\n"))
+```
+
+```{r}
+head(gene_sets)
+```
+
+```{r}
+msigdbr_collections()
+```
+
+```{r}
+msigdbr_species()
+```
+
+## Running clusterProfiler
+
+### Settings the variables
+
+```{r}
+name_of_comparison  <- 'sleepdeprived_vs_control'
+padj_cutoff         <- 0.05
+genecount_cutoff    <- 5
+filename_prefix     <- paste0(name_of_comparison, '_', name_of_gene_set)
+```
+
+### Run clusterProfiler Overrepresentation Analysis
+
+```{r}
+?enricher()
+```
+
+```{r}
+res <- enricher(gene          = df_sig$GeneSymbol,
+                TERM2GENE     = gene_sets,
+                universe      = background_genes,
+                minGSSize     = genecount_cutoff,
+                pvalueCutoff  = padj_cutoff)
+
+cat(paste("Total enriched pathways:", nrow(as.data.frame(res)), "\n"))
+```
+
+### Extract the enrichment results
+
+```{r}
+res_df <- res@result
+
+res_df_sig <- res_df %>%
+  mutate(minuslog10padj = -log10(p.adjust))
+
+head(res_df_sig)
+```
+
+### Saving the results
+
+```{r}
+write.csv(res_df_sig, file.path(out_path, paste0(filename_prefix, '_resclusterprofiler.csv')), row.names = FALSE)
+write.csv(df_sig,     file.path(out_path, paste0(name_of_comparison, '_degs.csv')),            row.names = FALSE)
+```
+
+## Visualizations
+
+```{r}
+res_filtered <- res
+
+res_filtered@result <- res@result[
+  str_detect(res@result$Description, "TRANSPORT|FATTY"), ]
+```
+
+### Barplot arranged by counts
+
+```{r}
+p1 <- suppressWarnings(
+  barplot(res_filtered,
+          showCategory = 15,
+          title = paste(name_of_gene_set, "Enrichment\n", name_of_comparison))
+)
+print(p1)
+
+ggsave(filename = file.path(out_path, paste0(filename_prefix, "_barplot.pdf")),
+       plot = p1, width = 10, height = 8)
+```
+
+### Barplot arranged by q-values
+
+```{r}
+p1a <- suppressWarnings(
+  mutate(res_filtered, log10qvalue = -log(qvalue, base = 10)) |>
+  barplot(x = "log10qvalue", showCategory = 15,
+          title = paste(name_of_gene_set, "Enrichment\n", name_of_comparison))
+)
+print(p1a)
+
+ggsave(filename = file.path(out_path, paste0(filename_prefix, "_barplot2.pdf")),
+       plot = p1a, width = 10, height = 8)
+```
+
+### Dotplot
+
+```{r}
+p2 <- suppressWarnings(
+  dotplot(res_filtered, showCategory = 20,
+          title = paste(name_of_gene_set, "Enrichment\n", name_of_comparison),
+          x = "GeneRatio", color = "p.adjust", size = "Count")
+)
+print(p2)
+
+ggsave(filename = file.path(out_path, paste0(filename_prefix, "_dotplot.pdf")),
+       plot = p2, width = 10, height = 8)
+```
+
+### Heatplot
+
+```{r}
+p3 <- suppressWarnings((heatplot(res_filtered, showCategory = 15)))
+p3 <- p3 +
+  theme(axis.text.x = element_text(size = 10, angle = 90, hjust = 1, vjust = 0.5))
+print(p3)
+
+ggsave(filename = file.path(out_path, paste0(filename_prefix, "_heatplot.pdf")),
+       plot = p3, width = 14, height = 8)
+```
+
+### Enrichment map
+
+```{r}
+enrichres_sim <- pairwise_termsim(res)
+p4 <- emapplot(enrichres_sim, showCategory = 45)
+p4 <- p4 +
+  ggrepel::geom_text_repel(aes(label = name), size = 2, max.overlaps = 50)
+print(p4)
+
+ggsave(filename = file.path(out_path, paste0(filename_prefix, "_enrichmentmap.pdf")),
+       plot = p4, width = 14, height = 12)
+```
+
+### Upset plot
+
+```{r}
+p5 <- upsetplot(res_filtered, n = 15)
+p5 <- p5 +
+  theme(axis.text.y = element_text(size = 6, face = "plain"),
+        axis.text.x = element_text(size = 8))
+print(p5)
+
+ggsave(filename = file.path(out_path, paste0(filename_prefix, "_upsetplot.pdf")),
+       plot = p5, width = 14, height = 8)
+```
+
+### Treeplot
+
+```{r}
+res_sim <- pairwise_termsim(res)
+p6 <- treeplot(res_sim)
+p6 <- p6 + theme(text = element_text(size = 4))
+print(p6)
+
+ggsave(filename = file.path(out_path, paste0(filename_prefix, "_treeplot.pdf")),
+       plot = p6, width = 20, height = 8)
+```
+
+------------------------------------------------------------------------
+
+# GSEA
+
+### Prepare the data for GSEA
+
+```{r}
+library(tidyverse)
+gene_list <- df %>%
+  filter(!is.na(log2FoldChange)) %>%
+  arrange(desc(log2FoldChange)) %>%
+  distinct(GeneSymbol, .keep_all = TRUE) %>%
+  select(GeneSymbol, log2FoldChange) %>%
+  deframe()
+
+head(gene_list)
+tail(gene_list)
+```
+
+### Run the GSEA
+
+```{r}
+?GSEA()
+```
+
+```{r}
+gsea_result <- GSEA(
+  geneList      = gene_list,
+  TERM2GENE     = gene_sets,
+  minGSSize     = genecount_cutoff,
+  maxGSSize     = 500,
+  pvalueCutoff  = 1,
+  pAdjustMethod = "BH",
+  seed          = 42,
+  nPermSimple   = 1000,
+  verbose       = TRUE
+)
+```
+
+```{r}
+head(as.data.frame(gsea_result))
+```
+
+### Saving GSEA Results
+
+```{r}
+write.csv(
+  as.data.frame(gsea_result),
+  file.path(out_path, paste0(filename_prefix, '_resgsea.csv')),
+  row.names = FALSE
+)
+```
+
+## GSEA Visualizations
+
+### Dotplot
+
+```{r}
+p2gsea <- suppressWarnings(
+  dotplot(gsea_result, showCategory = 15,
+          title = paste(name_of_gene_set, "GSEA\n", name_of_comparison),
+          x = "GeneRatio", color = "p.adjust", size = "Count")
+)
+print(p2gsea)
+
+ggsave(filename = file.path(out_path, paste0(filename_prefix, "_dotplotgsea.pdf")),
+       plot = p2gsea, width = 10, height = 8)
+```
+
+### Enrichment plot — Individual pathway
+
+```{r}
+my_pathway <- "GOBP_HORMONE_TRANSPORT"
+
+pathway_info <- as.data.frame(gsea_result) %>%
+  filter(Description == my_pathway)
+
+p <- gseaplot2(
+  gsea_result,
+  geneSetID    = pathway_info$ID,
+  title        = paste0(pathway_info$Description,
+                        "\nNES = ", round(pathway_info$NES, 3),
+                        " | FDR = ", signif(pathway_info$p.adjust, 3)),
+  color        = "#E64B35",
+  pvalue_table = TRUE
+)
+print(p)
+
+ggsave(filename = file.path(out_path, paste0(filename_prefix, "_interest_gsea_plot.pdf")),
+       plot = p, width = 10, height = 8)
+```
+
+### Top 5 pathways — individual plots
+
+```{r}
+top5 <- as.data.frame(gsea_result) %>%
+  arrange(p.adjust) %>%
+  slice(1:5)
+
+for (i in 1:5) {
+  p <- gseaplot2(
+    gsea_result,
+    geneSetID    = top5$ID[i],
+    title        = paste0("#", i, " | ", top5$Description[i],
+                          "\nNES = ", round(top5$NES[i], 3),
+                          " | FDR = ", signif(top5$p.adjust[i], 3)),
+    color        = "#E64B35",
+    pvalue_table = TRUE
+  )
+  print(p)
+}
+```
+
+### Top 5 pathways — combined plot
+
+```{r}
+gseaplot2(
+  gsea_result,
+  geneSetID    = top5$ID[1:5],
+  title        = "Top 5 Enriched Gene Sets",
+  pvalue_table = TRUE,
+  color        = c("#E64B35", "#4DBBD5", "#00A087", "#3C5488", "#F39B7F")
+)
+```
+
+### Take a snapshot with renv of the environment AFTER all libraries are loaded
+
+```{r, results="hide"}
+# renv snapshot 
+# This records all currently loaded packages and their versions into renv.lock
+# Run this ONCE after confirming all packages load correctly
+renv::snapshot()
+# end renv snapshot 
+```
+
+```{r, results="hide"}
+writeLines(capture.output(sessionInfo()),
+           file.path(out_path, 'clusterProfiler_sessionInfo.txt'))
+```
